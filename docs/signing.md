@@ -76,19 +76,22 @@ installing it by hand. Either way the answer is a new key:
    with the new password and stop. Out of the checkout, not renamed in place: `.gitignore`
    does not cover a name like `keystore.jks.old`.
 2. Generate the new key. The password goes to keytool through the environment, not on its
-   command line. The last lines print the new certificate's dates and SHA-256 and, once, the
-   password; when keytool fails, no password is printed:
+   command line. The umask makes keytool create the keystore private (mode 600). The
+   parentheses run it all in a subshell, so neither the umask nor `SHUSHLY_NEW_PASSWORD` stays
+   set afterwards. The last lines print the new certificate's dates and SHA-256 and, once,
+   the password; when keytool fails, no password is printed:
 
    ```bash
-   export SHUSHLY_NEW_PASSWORD=$(openssl rand -hex 24)
-   keytool -genkeypair -keystore keystore.jks -storetype PKCS12 -alias shushly \
-       -keyalg RSA -keysize 4096 -validity 10000 \
-       -dname "CN=Shushly, O=hawwwran" -storepass:env SHUSHLY_NEW_PASSWORD &&
-       chmod 600 keystore.jks &&
-       keytool -list -v -keystore keystore.jks -storepass:env SHUSHLY_NEW_PASSWORD |
-           grep -E 'Valid from|SHA256:' &&
-       echo "$SHUSHLY_NEW_PASSWORD"
-   unset SHUSHLY_NEW_PASSWORD
+   (
+       umask 077
+       export SHUSHLY_NEW_PASSWORD=$(openssl rand -hex 24)
+       keytool -genkeypair -keystore keystore.jks -storetype PKCS12 -alias shushly \
+           -keyalg RSA -keysize 4096 -validity 10000 \
+           -dname "CN=Shushly, O=hawwwran" -storepass:env SHUSHLY_NEW_PASSWORD &&
+           keytool -list -v -keystore keystore.jks -storepass:env SHUSHLY_NEW_PASSWORD |
+               grep -E 'Valid from|SHA256:' &&
+           echo "$SHUSHLY_NEW_PASSWORD"
+   )
    ```
 
 3. Put the password into `SHUSHLY_KEYSTORE_PASSWORD` and `SHUSHLY_KEY_PASSWORD` in

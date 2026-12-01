@@ -97,9 +97,11 @@ android {
     }
 }
 
+val signingCheckTask = "validateSigningRelease"
+
 // With the keystore but without its password, packaging would stop at a "password was incorrect"
 // that names neither the property nor the file it belongs in.
-tasks.matching { it.name == "validateSigningRelease" }.configureEach {
+tasks.matching { it.name == signingCheckTask }.configureEach {
     val missing = listOf("SHUSHLY_KEYSTORE_PASSWORD", "SHUSHLY_KEY_PASSWORD")
         .filter { (project.findProperty(it) as? String).isNullOrBlank() }
     // An input, so that Gradle doesn't skip the task as up to date after the line went missing.
@@ -110,6 +112,18 @@ tasks.matching { it.name == "validateSigningRelease" }.configureEach {
                 "Not set in ~/.gradle/gradle.properties: ${missing.joinToString()} (docs/signing.md)",
             )
         }
+    }
+}
+
+// The task name is the Android plugin's. Without this, a plugin that renamed the task would drop
+// the check above without a word.
+afterEvaluate {
+    val releaseIsSigned = android.buildTypes.getByName("release").signingConfig != null
+    if (releaseIsSigned && signingCheckTask !in tasks.names) {
+        throw GradleException(
+            "No $signingCheckTask task: give the missing-password check in app/build.gradle.kts " +
+                "the Android plugin's current name for it",
+        )
     }
 }
 
