@@ -1,0 +1,539 @@
+#!/usr/bin/env bash
+# Release script for Project Manager: ~/git/project-manager/docs/project-folder.md (spec 1).
+#
+# app:    bumps the version, runs the unit tests, builds and signs the APK on this computer, and
+#         publishes it as a GitHub release and to the F-Droid repo of the hwnhub channel. Shushly
+#         does not look for updates itself: a phone gets them through an F-Droid client that has
+#         the channel. The release notes are committed with the bump (fastlane
+#         changelogs/<versionCode>.txt), so the tag carries what the client shows as "what's new".
+# hwnhub: publishes the APK of an existing GitHub release to the channel again, for a release
+#         whose channel push failed after the tag was out. It takes the release's own APK, so
+#         the channel serves the same file the GitHub release does.
+#
+# Nothing is signed in CI: the key stays on this computer (docs/signing.md), and an APK without
+# the release certificate is refused before anything is pushed, as every phone would refuse it
+# as an update. The APK is placed into the channel by hwnhub's own publish-apk.sh, from a fresh
+# clone of hwnhub in the work folder, so ~/git/hwnhub is not touched.
+set -euo pipefail
+
+REPO="hawwwran/shushly"
+APP_ID="com.hawwwran.shushly"
+APP_NAME="Shushly"
+KEY_ALIAS="shushly"
+# SHA-256 of the signing certificate, as apksigner prints it (docs/signing.md). Not a secret.
+CERT_SHA256="80f58976c532abce47b563e848a164889c6d83e9781d5d432031aebf2d65c1b4"
+VERSION_FILE="app/build.gradle.kts"
+# What the F-Droid client shows about the app: title, summary, description, icon, and per
+# build the release notes.
+METADATA_DIR="fastlane/metadata/android"
+CATEGORY="System"
+
+HWNHUB_REPO="hawwwran/hwnhub"
+HWNHUB_URL="https://hawwwran.github.io/hwnhub"
+# Where publish-apk.sh looks for the key that signs the F-Droid repo's index.
+HWNHUB_FDROID_KEY_DIR="$HOME/.config/hwnhub/fdroid"
+# No file watching: the clone is built once and thrown away. Lean: the computer is in use while
+# it builds (no parallel work, two workers, Kotlin compiled in Gradle's own process, no daemon
+# left behind).
+GRADLE=(./gradlew --console=plain --no-watch-fs --no-daemon --no-parallel --max-workers=2
+    -Pkotlin.compiler.execution.strategy=in-process)
+
+describe() {
+    cat <<'JSON'
+{
+  "spec": 1,
+  "actions": [
+    {"id": "app", "label": "Android app",
+     "summary": "Bumps the version, builds and signs the APK on this computer and publishes it as a GitHub release and to the F-Droid repo of the hwnhub channel.",
+     "kind": "release",
+     "tag": "v{version}",
+     "notes": true,
+     "dry_run": true,
+     "notes_context": "Shushly is an Android app that keeps the phone quiet with a Do Not Disturb rule of its own and plays a sound only for the notifications an AI model judges important, using the user's own OpenAI API key. The notes are shown on the GitHub release and by the F-Droid client as what's new, as plain text of at most 500 characters: short bullets about what changed for the person using it."},
+    {"id": "hwnhub", "label": "hwnhub channel",
+     "summary": "Publishes the APK of an existing GitHub release to the F-Droid repo of the hwnhub channel.",
+     "kind": "publish",
+     "tag": "v{version}",
+     "from_branch": true,
+     "dry_run": true}
+  ]
+}
+JSON
+}
+
+project_dir() {
+    echo "${PM_PROJECT_DIR:-$PWD}"
+}
+
+# The JDK gradle.properties pins the build to.
+jdk_dir() {
+    sed -n 's/^org\.gradle\.java\.home=//p' "$(project_dir)/gradle.properties"
+}
+
+sdk_dir() {
+    local dir
+    for dir in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" \
+        "$(sed -n 's/^sdk\.dir=//p' "$(project_dir)/local.properties" 2>/dev/null)" "$HOME/Android/Sdk"; do
+        if [ -n "$dir" ] && [ -d "$dir/build-tools" ]; then
+            echo "$dir"
+            return
+        fi
+    done
+}
+
+# The newest build-tools copy of apksigner or aapt2.
+sdk_tool() {
+    find "$(sdk_dir)/build-tools" -maxdepth 2 -name "$1" 2>/dev/null | sort -V | tail -n 1
+}
+
+# apksigner takes `java` from the PATH; it gets the build's JDK.
+apk_certificate() {
+    PATH="$(jdk_dir)/bin:$PATH" "$(sdk_tool apksigner)" verify --print-certs "$1" \
+        | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+}
+
+# A field of the APK's package line. The space keeps "name" from matching
+# compileSdkVersionCodename.
+apk_field() {
+    "$(sdk_tool aapt2)" dump badging "$1" | sed -n "1s/.* $2='\([^']*\)'.*/\1/p"
+}
+
+file_version() {
+    sed -n -E 's/^ *versionName = "([^"]+)".*/\1/p' "$1/$VERSION_FILE"
+}
+
+file_code() {
+    sed -n -E 's/^ *versionCode = ([0-9]+).*/\1/p' "$1/$VERSION_FILE"
+}
+
+# The versionCode the tag $1 was released with, read in the repository at $2; nothing when
+# it lacks the tag.
+tag_code() {
+    git -C "$2" show "$1:$VERSION_FILE" 2>/dev/null | sed -n -E 's/^ *versionCode = ([0-9]+).*/\1/p'
+}
+
+# Fields ("version", "version_code") of the app's entry in the channel as it is served now,
+# from one copy of apps.json, separated by spaces; nothing when the app is not there yet.
+# Fails when the channel cannot be read. The query and the header get past GitHub Pages'
+# cache, which keeps apps.json for up to 10 minutes.
+channel_field() {
+    local apps
+    apps=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' \
+        "$HWNHUB_URL/apps.json?t=$(date +%s%N)" 2>/dev/null) || return 1
+    printf '%s' "$apps" | python3 -c '
+import json, sys
+try:
+    apps = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+entry = next((a for a in apps if a.get("app_id") == sys.argv[1] and a.get("kind") == "apk"), None)
+print(" ".join(str(entry.get(field, "")) for field in sys.argv[2:]) if entry else "")' "$APP_ID" "$@"
+}
+
+# A value from ~/.gradle/gradle.properties. Plain values only: a value written with
+# backslash escapes is not unescaped here as Gradle would.
+gradle_property() {
+    sed -n -E "s/^[[:space:]]*$1[[:space:]]*[=:][[:space:]]*//p" "$HOME/.gradle/gradle.properties" 2>/dev/null | tail -n 1
+}
+
+# Stops unless the APK is the app, at the version being released, signed with the release key.
+verify_apk() {
+    local apk=$1 certificate name version
+    if ! certificate=$(apk_certificate "$apk"); then
+        echo "::fail apksigner does not accept the APK's signature"
+        exit 1
+    fi
+    name=$(apk_field "$apk" name)
+    version=$(apk_field "$apk" versionName)
+    echo "APK: $name $version (build $(apk_field "$apk" versionCode)), certificate $certificate"
+    if [ "$name" != "$APP_ID" ]; then
+        echo "::fail The APK is $name, not $APP_ID"
+        exit 1
+    fi
+    if [ "$version" != "$PM_VERSION" ]; then
+        echo "::fail The APK says version $version, not $PM_VERSION"
+        exit 1
+    fi
+    if [ "$certificate" != "$CERT_SHA256" ]; then
+        echo "::fail The APK is not signed with the release key (docs/signing.md); no installed app could update to it"
+        exit 1
+    fi
+}
+
+check_github() {
+    local repo
+    if ! command -v gh >/dev/null 2>&1; then
+        echo "::fail gh is not installed"
+        echo "::hint sudo apt install gh"
+        return 1
+    fi
+    if ! gh auth status >/dev/null 2>&1; then
+        echo "::fail Not logged in to GitHub"
+        echo "::hint gh auth login"
+        return 1
+    fi
+    echo "::ok Logged in to GitHub as $(gh api user --jq .login 2>/dev/null)"
+    for repo in "$REPO" "$HWNHUB_REPO"; do
+        if [ "$(gh api "repos/$repo" --jq .permissions.push 2>/dev/null)" != true ]; then
+            echo "::fail No push access to $repo"
+            return 1
+        fi
+        echo "::ok Can push to $repo"
+    done
+    # run takes publish-apk.sh from a fresh clone of hwnhub, not from ~/git/hwnhub.
+    if ! gh api "repos/$HWNHUB_REPO/contents/publish-apk.sh" --jq .name >/dev/null 2>&1; then
+        echo "::fail $HWNHUB_REPO has no publish-apk.sh on its default branch"
+        return 1
+    fi
+    echo "::ok $HWNHUB_REPO has publish-apk.sh"
+}
+
+check_channel() {
+    local ready=0 tool
+    for tool in python3 curl; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "::fail $tool is not installed; it reads which build the channel serves"
+            echo "::hint sudo apt install $tool"
+            ready=1
+        fi
+    done
+    if command -v fdroid >/dev/null 2>&1; then
+        echo "::ok fdroid is installed"
+    else
+        echo "::fail fdroid is not installed; it makes and signs the F-Droid repo's index"
+        echo "::hint See 'One-time setup' in hwnhub's README"
+        ready=1
+    fi
+    if [ -f "$(project_dir)/$METADATA_DIR/en-US/summary.txt" ]; then
+        echo "::ok The F-Droid listing texts are in $METADATA_DIR"
+    else
+        echo "::fail No $METADATA_DIR/en-US/summary.txt: the F-Droid listing needs it"
+        ready=1
+    fi
+    if [ -f "$HWNHUB_FDROID_KEY_DIR/keystore.p12" ] && [ -f "$HWNHUB_FDROID_KEY_DIR/keystore-pass" ]; then
+        echo "::ok The hwnhub F-Droid repo key is in place"
+    else
+        echo "::fail The hwnhub F-Droid repo key is not in $HWNHUB_FDROID_KEY_DIR"
+        echo "::hint Restore keystore.p12 and keystore-pass from the backup: hwnhub's README"
+        ready=1
+    fi
+    return "$ready"
+}
+
+check_sdk() {
+    if [ -z "$(sdk_tool apksigner)" ] || [ -z "$(sdk_tool aapt2)" ]; then
+        echo "::fail No Android SDK with build-tools found"
+        echo "::hint Set ANDROID_HOME, or sdk.dir in local.properties"
+        return 1
+    fi
+    echo "::ok Android SDK at $(sdk_dir)"
+}
+
+check_jdk() {
+    if [ ! -x "$(jdk_dir)/bin/java" ]; then
+        echo "::fail No JDK at $(jdk_dir) (org.gradle.java.home in gradle.properties)"
+        echo "::hint sudo apt install openjdk-21-jdk"
+        return 1
+    fi
+    echo "::ok JDK at $(jdk_dir)"
+}
+
+# Signs a throwaway jar the way the build signs the APK. That takes the keystore password,
+# the alias and the key password together, which listing the keystore would not.
+check_key() {
+    local keystore store_pass key_pass alias fingerprint probe jdk
+    keystore="$(project_dir)/keystore.jks"
+    jdk=$(jdk_dir)
+    store_pass=$(gradle_property SHUSHLY_KEYSTORE_PASSWORD)
+    key_pass=$(gradle_property SHUSHLY_KEY_PASSWORD)
+    alias=$(gradle_property SHUSHLY_KEY_ALIAS)
+    alias=${alias:-$KEY_ALIAS}
+    if [ ! -f "$keystore" ]; then
+        echo "::fail No keystore.jks in $(project_dir)"
+        echo "::hint Restore it from the backup: docs/signing.md"
+        return 1
+    fi
+    if [ -z "$store_pass" ] || [ -z "$key_pass" ]; then
+        echo "::fail SHUSHLY_KEYSTORE_PASSWORD or SHUSHLY_KEY_PASSWORD is missing from ~/.gradle/gradle.properties"
+        echo "::hint Restore the three SHUSHLY_ lines from the backup: docs/signing.md"
+        return 1
+    fi
+    probe=$(mktemp -d)
+    (cd "$probe" && echo probe > probe.txt && "$jdk/bin/jar" cf probe.jar probe.txt)
+    if ! SHUSHLY_STORE="$store_pass" SHUSHLY_KEY="$key_pass" "$jdk/bin/jarsigner" -keystore "$keystore" \
+        -storepass:env SHUSHLY_STORE -keypass:env SHUSHLY_KEY "$probe/probe.jar" "$alias" >/dev/null 2>&1; then
+        rm -rf "$probe"
+        echo "::fail keystore.jks cannot sign with the SHUSHLY_ values in ~/.gradle/gradle.properties" \
+            "(keystore password, key password or alias; a value with backslash escapes is not understood here)"
+        return 1
+    fi
+    rm -rf "$probe"
+    fingerprint=$(SHUSHLY_STORE="$store_pass" "$jdk/bin/keytool" -list -keystore "$keystore" -alias "$alias" \
+        -storepass:env SHUSHLY_STORE 2>/dev/null | sed -n 's/.*(SHA-256): //p' | tr -d ':' | tr 'A-F' 'a-f')
+    if [ "$fingerprint" != "$CERT_SHA256" ]; then
+        echo "::fail keystore.jks holds another key than the release key ($CERT_SHA256)"
+        echo "::hint Compare with docs/signing.md"
+        return 1
+    fi
+    echo "::ok keystore.jks signs with the release key"
+}
+
+check_app() {
+    local ready=0
+    check_github || ready=1
+    check_sdk || ready=1
+    if check_jdk; then
+        check_key || ready=1
+    else
+        ready=1
+    fi
+    check_channel || ready=1
+    echo "::current $(file_version "$(project_dir)")"
+    return "$ready"
+}
+
+check_hwnhub() {
+    local ready=0 fields live live_code
+    check_github || ready=1
+    check_sdk || ready=1
+    check_jdk || ready=1
+    check_channel || ready=1
+    # Unread, the channel would pass for one that does not serve the app yet.
+    if ! fields=$(channel_field version version_code); then
+        echo "::fail Cannot read $HWNHUB_URL/apps.json to see which build the channel serves"
+        echo "::hint GitHub Pages may be down for a moment; check again"
+        return 1
+    fi
+    read -r live live_code <<<"$fields" || true
+    # Project Manager offers only the tags newer than ::current. A version released again after
+    # a removal keeps its name, while the channel may still serve the removed build: the live
+    # version counts only when its build is its tag's.
+    if [ -n "$live" ] && [ "$(tag_code "v$live" "$(project_dir)")" = "$live_code" ]; then
+        echo "::current $live"
+    fi
+    return "$ready"
+}
+
+# check looks for the listing in the checkout; run builds from the pushed branch, which may
+# lack it.
+require_listing() {
+    if [ ! -f "$METADATA_DIR/en-US/summary.txt" ]; then
+        echo "::fail The pushed branch has no $METADATA_DIR/en-US/summary.txt: commit and push the F-Droid listing first"
+        exit 1
+    fi
+}
+
+# Commits $apk, with a freshly signed index, to gh-pages of a fresh hwnhub clone in the work
+# folder ($hub). publish-apk.sh checks the APK again: the app id, the version, the release key,
+# not a debug build. Nothing leaves the machine here.
+build_into_channel() {
+    hub="$PM_WORK_DIR/hwnhub"
+    echo "::step Fetching the hwnhub channel"
+    rm -rf "$hub"
+    if ! git clone --quiet "https://github.com/$HWNHUB_REPO.git" "$hub" </dev/null; then
+        echo "::fail Cloning $HWNHUB_REPO failed; nothing was pushed to the channel"
+        exit 1
+    fi
+    if [ ! -x "$hub/publish-apk.sh" ]; then
+        echo "::fail $HWNHUB_REPO has no publish-apk.sh on its default branch; nothing was pushed to the channel"
+        exit 1
+    fi
+
+    echo "::step Placing the APK into the channel's F-Droid repo"
+    # The SDK and the JDK this script found, which need not be the ones on PATH.
+    if ! ANDROID_HOME="$(sdk_dir)" PATH="$(jdk_dir)/bin:$PATH" "$hub/publish-apk.sh" \
+        --apk "$apk" --app-id "$APP_ID" --app-name "$APP_NAME" \
+        --version "$PM_VERSION" --cert-sha256 "$CERT_SHA256" \
+        --metadata-dir "$PWD/$METADATA_DIR" --category "$CATEGORY" \
+        --fdroid-key-dir "$HWNHUB_FDROID_KEY_DIR" </dev/null; then
+        echo "::fail publish-apk.sh refused the APK or could not sign the index; nothing was pushed to the channel"
+        exit 1
+    fi
+    # publish-apk.sh makes no commit when the channel serves this build already, so the
+    # gh-pages it leaves is checked, not its last commit.
+    if ! git -C "$hub" show gh-pages:apps.json 2>/dev/null | python3 -c '
+import json, sys
+apps = json.load(sys.stdin)
+sys.exit(0 if any(a.get("app_id") == sys.argv[1] and a.get("kind") == "apk"
+                  and a.get("version") == sys.argv[2] and str(a.get("version_code")) == sys.argv[3]
+                  for a in apps) else 1)' "$APP_ID" "$PM_VERSION" "$(apk_field "$apk" versionCode)"; then
+        echo "::fail gh-pages does not list $APP_ID $PM_VERSION after publish-apk.sh; nothing was pushed to the channel"
+        exit 1
+    fi
+}
+
+# Pushes the commit build_into_channel made and waits for GitHub Pages to serve it. Fails, for
+# the caller to say what follows, when the push is refused: another app may have been
+# published meanwhile.
+push_channel() {
+    local code deadline
+    code=$(apk_field "$apk" versionCode)
+    echo "::step Pushing the hwnhub channel"
+    git -C "$hub" push --quiet origin gh-pages </dev/null || return 1
+
+    # The build number, not the version name: a version published again keeps its name.
+    echo "::step Waiting for GitHub Pages to serve build $code"
+    deadline=$((SECONDS + 180))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        [ "$(channel_field version_code || true)" = "$code" ] && return 0
+        sleep 5
+    done
+    echo "::warn $HWNHUB_URL does not serve build $code after 3 minutes; GitHub Pages may be slow:" \
+        "https://github.com/$HWNHUB_REPO/deployments"
+}
+
+run_app() {
+    local current code apk body
+    require_listing
+    echo "::step Setting the version to $PM_VERSION"
+    current=$(file_version .)
+    if [ "$(printf '%s\n' "$current" "$PM_VERSION" | sort -V | tail -n 1)" != "$PM_VERSION" ]; then
+        echo "::fail The app is at $current already; release that version or a higher one"
+        exit 1
+    fi
+    # Android and the F-Droid client compare versionCode, not the name: every release needs a
+    # higher one, also one made again after a removed release, whose files carry its name
+    # already (a phone may have installed the removed build).
+    code=$(($(file_code .) + 1))
+    sed -i -E "s/^( *versionCode = )[0-9]+/\1$code/; s/^( *versionName = )\"[^\"]+\"/\1\"$PM_VERSION\"/" "$VERSION_FILE"
+    grep -E "^ *version(Code|Name) = " "$VERSION_FILE"
+    # The notes go into the release commit, where the F-Droid metadata keeps them per build.
+    if [ -s "${PM_NOTES_FILE:-}" ]; then
+        mkdir -p "$METADATA_DIR/en-US/changelogs"
+        cp "$PM_NOTES_FILE" "$METADATA_DIR/en-US/changelogs/$code.txt"
+    fi
+    # A fresh clone lacks the two things git ignores: where the SDK is, and the keystore.
+    printf 'sdk.dir=%s\n' "$(sdk_dir)" > local.properties
+
+    echo "::step Running the unit tests"
+    if ! "${GRADLE[@]}" :app:testDebugUnitTest </dev/null; then
+        echo "::fail The unit tests failed; nothing was pushed"
+        exit 1
+    fi
+
+    echo "::step Building and signing the APK"
+    if ! "${GRADLE[@]}" :app:assembleRelease "-PSHUSHLY_KEYSTORE_FILE=$PM_PROJECT_DIR/keystore.jks" </dev/null; then
+        echo "::fail Building the APK failed; nothing was pushed"
+        exit 1
+    fi
+    apk="$PM_WORK_DIR/shushly-$PM_VERSION.apk"
+    if ! cp app/build/outputs/apk/release/app-release.apk "$apk"; then
+        echo "::fail No signed APK came out of the build (keystore.jks or its passwords?); nothing was pushed"
+        exit 1
+    fi
+
+    echo "::step Verifying the APK"
+    verify_apk "$apk"
+
+    git add "$VERSION_FILE" "$METADATA_DIR"
+    git diff --cached --quiet || git commit --quiet -m "Release $PM_TAG"
+    git tag -a "$PM_TAG" -m "$APP_NAME $PM_VERSION"
+
+    build_into_channel
+
+    body="$PM_WORK_DIR/release-body.md"
+    {
+        if [ -s "${PM_NOTES_FILE:-}" ]; then
+            echo "## Changes"
+            echo
+            cat "$PM_NOTES_FILE"
+            echo
+        fi
+        echo "## Getting it"
+        echo
+        echo "Add the hwnhub repo to an F-Droid client on the phone and install Shushly from there;"
+        echo "the client then keeps it updated: $HWNHUB_URL/"
+        echo
+        echo "Or download \`$(basename "$apk")\` below and open it on the phone; Android asks to allow"
+        echo "installing from the browser first. Shushly does not look for updates itself."
+        if [ -n "${PM_PREVIOUS_TAG:-}" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PM_PREVIOUS_TAG" "$PM_TAG"
+        fi
+    } > "$body"
+
+    if [ "${PM_DRY_RUN:-}" = 1 ]; then
+        echo "::warn Dry run: $apk was built and verified; the release commit and $PM_TAG are in $PWD," \
+            "the channel commit in $hub; nothing was pushed"
+        return 0
+    fi
+
+    echo "::point-of-no-return"
+    echo "::step Pushing $PM_DEFAULT_BRANCH and $PM_TAG"
+    if ! git push --quiet origin "HEAD:$PM_DEFAULT_BRANCH"; then
+        echo "::fail Pushing $PM_DEFAULT_BRANCH failed; nothing was pushed"
+        exit 1
+    fi
+    [ "$(git rev-parse HEAD)" = "$PM_SOURCE_COMMIT" ] || echo "::commit $(git rev-parse HEAD)"
+    if ! git push --quiet origin "$PM_TAG"; then
+        echo "::fail $PM_DEFAULT_BRANCH has the release commit, but pushing $PM_TAG failed; release $PM_VERSION again"
+        exit 1
+    fi
+
+    echo "::step Creating the GitHub release"
+    if ! gh release create "$PM_TAG" --repo "$REPO" --title "$APP_NAME $PM_VERSION" --notes-file "$body" "$apk" </dev/null; then
+        echo "::fail $PM_TAG is pushed, but creating its GitHub release failed." \
+            "Remove $PM_TAG on the project's page and release again"
+        exit 1
+    fi
+    # Phones update from the channel, so a release that stops short of it is not out yet.
+    if ! push_channel; then
+        echo "::fail $PM_TAG is out on GitHub, but pushing gh-pages of $HWNHUB_REPO failed (another app may" \
+            "have been published meanwhile); the 'hwnhub channel' action publishes it to the channel"
+        exit 1
+    fi
+    echo "::url $(gh release view "$PM_TAG" --repo "$REPO" --json url --jq .url)"
+}
+
+run_hwnhub() {
+    local download name apk
+    require_listing
+    echo "::step Fetching the APK of the $PM_TAG release"
+    download="$PM_WORK_DIR/release"
+    # By name, so that the channel gets the file the GitHub release carries.
+    name="shushly-$PM_VERSION.apk"
+    if ! gh release download "$PM_TAG" --repo "$REPO" --pattern "$name" --dir "$download" </dev/null; then
+        echo "::fail The $PM_TAG release on GitHub has no $name; the 'Android app' action makes one"
+        exit 1
+    fi
+    apk="$download/$name"
+
+    echo "::step Verifying the APK"
+    verify_apk "$apk"
+
+    build_into_channel
+    if [ "${PM_DRY_RUN:-}" = 1 ]; then
+        echo "::warn Dry run: the channel commit was made in $hub and not pushed"
+        return 0
+    fi
+    echo "::point-of-no-return"
+    if ! push_channel; then
+        echo "::fail Pushing gh-pages of $HWNHUB_REPO failed (another app may have been published meanwhile);" \
+            "run the 'hwnhub channel' action again"
+        exit 1
+    fi
+    echo "::url $HWNHUB_URL/"
+}
+
+run() {
+    : "${PM_VERSION:?}" "${PM_TAG:?}" "${PM_WORK_DIR:?}"
+    case "${1:-}" in
+        app) : "${PM_PROJECT_DIR:?}" "${PM_DEFAULT_BRANCH:?}" "${PM_SOURCE_COMMIT:?}"; run_app ;;
+        hwnhub) run_hwnhub ;;
+        *) echo "::fail Unknown action: ${1:-}"; exit 2 ;;
+    esac
+}
+
+check() {
+    case "${1:-}" in
+        app) check_app ;;
+        hwnhub) check_hwnhub ;;
+        *) echo "::fail Unknown action: ${1:-}"; return 2 ;;
+    esac
+}
+
+case "${1:-}" in
+    describe) describe ;;
+    check) check "${2:-}" ;;
+    run) run "${2:-}" ;;
+    *) echo "usage: release describe | check ACTION | run ACTION" >&2; exit 2 ;;
+esac

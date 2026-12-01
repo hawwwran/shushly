@@ -13,6 +13,7 @@ Package `com.hawwwran.shushly` (debug installs as `.debug`). minSdk 31, targetSd
 The Gradle daemon is pinned to JDK 21 in `gradle.properties` (the machine default JDK is unsupported by this AGP line), so `./gradlew` works without setting `JAVA_HOME`.
 
 - Build debug APK: `./gradlew :app:assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk`
+- Build release APK: `./gradlew :app:assembleRelease` → `app/build/outputs/apk/release/app-release.apk`, signed with the release key when `keystore.jks` is in the repo root (`docs/signing.md`); without it the build writes an unsigned `app-release-unsigned.apk` instead
 - All unit tests (pure JVM, no device): `./gradlew :app:testDebugUnitTest`
 - One class or method: `./gradlew :app:testDebugUnitTest --tests "com.hawwwran.shushly.service.listener.NotificationPipelineTest"` (append `.methodName` for a single case)
 - Install on the test device: `adb -s 10ACAF0ULK0027Y install -r app/build/outputs/apk/debug/app-debug.apk`
@@ -26,6 +27,14 @@ DND, listener survival, and audio routing are **not** unit-tested; they are veri
 - Get tap coordinates from `adb shell uiautomator dump` + the element's `bounds=`; screenshots are vertically scaled, so don't eyeball them. Capture with `adb shell screencap -p /sdcard/s.png && adb pull /sdcard/s.png`.
 - logcat is flaky on FunTouch after a process restart; treat the in-app **Decision history** screen as the source of truth for what the pipeline decided.
 - `adb cmd statusbar click-tile` is a no-op on this build; test the Quick Settings tile by tapping the real panel.
+
+## Release
+
+`.project-manager/release` (Project Manager runs it; the interface is in `~/git/project-manager/docs/project-folder.md`) bumps `versionCode` and `versionName`, runs the unit tests, builds and signs the APK on this computer, and publishes it as a GitHub release and to the F-Droid repo of the hwnhub channel (`~/git/hwnhub`, `publish-apk.sh`). Shushly has no updater of its own: phones update through an F-Droid client that has the channel. Its `hwnhub` action publishes an existing release's APK to the channel again.
+
+- **Signing key.** `keystore.jks` in the repo root (gitignored, alias `shushly`), its password in `~/.gradle/gradle.properties` as the three `SHUSHLY_` lines; `docs/signing.md` has the identity, the backup and what to do on a new computer. `CERT_SHA256` in the release script is the certificate's fingerprint and changes only with the key. The package name has to be registered with that fingerprint in Google's Android developer verification.
+- **Debug builds** are another app (`.debug`), signed with the computer's debug key, so they install beside a released Shushly and never replace it.
+- **Listing.** `fastlane/metadata/android/en-US/` holds what the F-Droid client shows: `title.txt`, `summary.txt` (80 characters at most), `description.txt` (4000) and `images/icon.png`. The release script writes each build's notes to `changelogs/<versionCode>.txt`. The icon is a 512x512 render of `res/drawable/ic_launcher.xml`: fdroid cannot take a vector launcher icon out of the APK, so render it again when the launcher icon changes.
 
 ## Architecture
 
