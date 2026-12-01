@@ -76,21 +76,28 @@ installing it by hand. Either way the answer is a new key:
    with the new password and stop. Out of the checkout, not renamed in place: `.gitignore`
    does not cover a name like `keystore.jks.old`.
 2. Generate the new key. The password goes to keytool through the environment, not on its
-   command line, and is printed once to be written down:
+   command line. The last lines print the new certificate's dates and SHA-256 and, once, the
+   password; when keytool fails, no password is printed:
 
    ```bash
    export SHUSHLY_NEW_PASSWORD=$(openssl rand -hex 24)
    keytool -genkeypair -keystore keystore.jks -storetype PKCS12 -alias shushly \
        -keyalg RSA -keysize 4096 -validity 10000 \
-       -dname "CN=Shushly, O=hawwwran" -storepass:env SHUSHLY_NEW_PASSWORD
-   chmod 600 keystore.jks
-   echo "$SHUSHLY_NEW_PASSWORD"
+       -dname "CN=Shushly, O=hawwwran" -storepass:env SHUSHLY_NEW_PASSWORD &&
+       chmod 600 keystore.jks &&
+       keytool -list -v -keystore keystore.jks -storepass:env SHUSHLY_NEW_PASSWORD |
+           grep -E 'Valid from|SHA256:' &&
+       echo "$SHUSHLY_NEW_PASSWORD"
+   unset SHUSHLY_NEW_PASSWORD
    ```
 
 3. Put the password into `SHUSHLY_KEYSTORE_PASSWORD` and `SHUSHLY_KEY_PASSWORD` in
-   `~/.gradle/gradle.properties`, and the keystore and the password into KeePass.
-4. Put the new certificate's SHA-256 (`keytool -list -v -keystore keystore.jks`) into
-   `CERT_SHA256` in `.project-manager/release`, there in lower case and without the colons, and
-   it, the file's SHA-256 and the dates into the table above.
+   `~/.gradle/gradle.properties`, and the keystore and the password into KeePass
+   as a new entry, the old one marked as replaced.
+4. Put the SHA-256 into `CERT_SHA256` in `.project-manager/release`, there in lower case and
+   without the colons. On this page it goes into the table as printed and, in the lower-case
+   form, into the expected output under "Checking a build"; the table also takes the file's
+   SHA-256 (`sha256sum keystore.jks`) and the dates. Commit and push: a release runs the
+   pushed script.
 5. Register the package name with the new certificate with Google, release, and have every phone
    uninstall the app and install the new build.
