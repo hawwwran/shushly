@@ -22,13 +22,37 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        create("release") {
+            // The release key stays out of git (docs/signing.md); its passwords come from
+            // ~/.gradle/gradle.properties. The release script builds in a fresh clone, which has no
+            // keystore, and points at the checkout's with -PSHUSHLY_KEYSTORE_FILE.
+            val keystoreProperty = project.findProperty("SHUSHLY_KEYSTORE_FILE") as? String
+            val keystore = rootProject.file(keystoreProperty ?: "keystore.jks")
+            // Without this a wrong path would quietly give an unsigned release APK.
+            if (keystoreProperty != null && !keystore.isFile) {
+                throw GradleException("SHUSHLY_KEYSTORE_FILE is not a file: $keystore")
+            }
+            if (keystore.isFile) {
+                storeFile = keystore
+                storePassword = (project.findProperty("SHUSHLY_KEYSTORE_PASSWORD") as? String) ?: ""
+                keyAlias = (project.findProperty("SHUSHLY_KEY_ALIAS") as? String)?.ifBlank { null } ?: "shushly"
+                keyPassword = (project.findProperty("SHUSHLY_KEY_PASSWORD") as? String) ?: ""
+            }
+        }
+    }
+
     buildTypes {
+        // Another app next to the released one, signed with the computer's debug key: it can't
+        // update the released app nor be updated by a release.
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
             buildConfigField("boolean", "USE_FAKE_CLASSIFIER", "true")
         }
         release {
+            // Without the keystore (another computer) the APK comes out unsigned.
+            signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile != null }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
