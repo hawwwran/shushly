@@ -97,6 +97,22 @@ android {
     }
 }
 
+// With the keystore but without its password, packaging would stop at a "password was incorrect"
+// that names neither the property nor the file it belongs in.
+tasks.matching { it.name == "validateSigningRelease" }.configureEach {
+    val missing = listOf("SHUSHLY_KEYSTORE_PASSWORD", "SHUSHLY_KEY_PASSWORD")
+        .filter { (project.findProperty(it) as? String).isNullOrBlank() }
+    // An input, so that Gradle doesn't skip the task as up to date after the line went missing.
+    inputs.property("missingSigningProperties", missing)
+    doFirst {
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "Not set in ~/.gradle/gradle.properties: ${missing.joinToString()} (docs/signing.md)",
+            )
+        }
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

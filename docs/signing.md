@@ -73,8 +73,8 @@ also publish it as a release of this repository or into the hwnhub channel, or t
 installing it by hand. Either way the answer is a new key:
 
 1. Move the old `keystore.jks`, if it is still there, out of the checkout: keytool would open it
-   with the new password and stop. Out of the checkout, not renamed in place: git ignores only
-   names that end in `.jks`.
+   with the new password and stop. Out of the checkout, not renamed in place: `.gitignore`
+   does not cover a name like `keystore.jks.old`.
 2. Generate the new key. The password goes to keytool through the environment, not on its
    command line, and is printed once to be written down:
 
